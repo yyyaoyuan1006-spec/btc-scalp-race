@@ -47,6 +47,33 @@ const MAX_HOLD_BARS = 60; // max bars to hold a position
 const CLIP_QUOTE_UNITS = 100_000_000n; // $100 per clip (USDC, 1e6 per dollar)
 const MAX_CLIPS = 10; // at most $1,000 open (the whole account)
 
+// Why these values — all measured on the frozen 24h dev window
+// (2026-11-30 10:00 UTC to 2026-12-01 10:00 UTC); full numbers in
+// TEST-REPORT.md. Nothing here is a guess.
+// - DIP_BPS 10 (not 15/20): dip 15 earns a little more per trade (+$10.40
+//   vs +$8.44) but trades only 32 times vs 58; dip 10 is the balance of
+//   dev-gate margin and frequency, because the race needs >=20 trades in a
+//   single 4h window and the two uptrend 4h blocks on the dev window gave
+//   23 and 20 trades at dip 10. Dip 8 trades 76 times but only +$3.88.
+// - EMA_SPAN 20 / TREND_SPAN 120: the dip is measured against the 20-minute
+//   mean; the uptrend filter (close above EMA120) is what makes the edge
+//   real — the same dip in a downtrend recovers ~0 bps. The family is
+//   robust across EMA spans 12/15/20 x dips 8/10/12/15 (all pass).
+// - TP_BPS 60, as a drip (one clip per bar): lets a winner ride the
+//   overshoot past the mean. Exiting on recovery to the mean was tested
+//   (variant V7) and loses money — it only captures the dip size (~10 bps),
+//   less than the ~15 bps round-trip cost, so 0 of 12 trips won.
+// - STOP_BPS 40: hard cap on a clip that keeps falling after entry.
+// - TRAIL_BPS 30, armed at TRAIL_ARM_BPS 20: once +20 bps in profit, exit
+//   if price falls 30 bps from the peak, so a winning leg is not given
+//   back in full.
+// - MAX_HOLD_BARS 60: a position that has not paid off within an hour is
+//   exited; stale positions tie up capital and drift.
+// - CLIP_QUOTE_UNITS $100 / MAX_CLIPS 10: $100 is the race's minimum buy
+//   notional. Clips cost nothing extra (fees and slippage are
+//   proportional) and each clip is a filled order, which is what the
+//   >=20-trade guardrail counts. 10 clips is $1,000, the whole account.
+
 // Exponential moving average in float64, seeded as the mean of the first
 // `span` closes. Deterministic: same bars in, same values out.
 class Ema {
@@ -131,6 +158,12 @@ await runBars({
         const nClips = cost > 0n ? Math.round(Number(cost) / Number(CLIP_QUOTE_UNITS)) : 0;
         if (nClips < MAX_CLIPS) {
           const amt = state.cash < CLIP_QUOTE_UNITS ? state.cash : CLIP_QUOTE_UNITS;
+          // Defensive guard: the race rejects buys below the $100 minimum.
+          // The `state.cash >= CLIP_QUOTE_UNITS` check above already forces
+          // amt to equal CLIP_QUOTE_UNITS, so this never fires; it exists
+          // so a future change to that check cannot silently emit a
+          // sub-minimum buy.
+          if (amt < CLIP_QUOTE_UNITS) return [];
           return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS }];
         }
       }
@@ -140,6 +173,13 @@ await runBars({
     // Flat: open with one $100 clip on a dip inside an uptrend.
     if (uptrend && dip >= DIP_BPS && state.cash >= CLIP_QUOTE_UNITS) {
       const amt = state.cash < CLIP_QUOTE_UNITS ? state.cash : CLIP_QUOTE_UNITS;
+      // Defensive guard: the race rejects buys below the $100 minimum.
+      // The `state.cash >= CLIP_QUOTE_UNITS` check above already forces
+      // amt to equal CLIP_QUOTE_UNITS, so this never fires; it exists so
+      // a future change to that check cannot silently emit a sub-minimum
+      // buy. It sits before `peak`/`entrySeq` are set, so a skipped buy
+      // never marks a position as opened.
+      if (amt < CLIP_QUOTE_UNITS) return [];
       peak = c;
       entrySeq = state.seq;
       return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS }];
